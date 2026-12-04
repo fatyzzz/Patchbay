@@ -479,7 +479,7 @@ public final class JavaPreparer {
     }
 
     private void loadCompatibility() throws Exception {
-        MapPackCatalog.Selected selection=MapPackCatalog.select(loader.getParent(),stockSha);
+        MapPackCatalog.Selected selection=MapPackCatalog.select(loader.getParent(),stockSha,stockJar);
         mapRoot=selection.directory();
         if(!selection.id().equals("legacy-bundled")){
             Path snapshotRoot=runtime.resolve("map-snapshot");
@@ -496,7 +496,7 @@ public final class JavaPreparer {
                     }
                 }
             }
-            MapPackCatalog.Selected fixed=MapPackCatalog.select(snapshotRoot,stockSha);
+            MapPackCatalog.Selected fixed=MapPackCatalog.select(snapshotRoot,stockSha,stockJar);
             if(!fixed.id().equals(selection.id()) || !fixed.version().equals(selection.version()))
                 throw new IOException("Installed map was refreshed during preparation; please retry");
             mapRoot=fixed.directory();
@@ -512,6 +512,12 @@ public final class JavaPreparer {
                 if(runtimeBuild!=null) throw new IOException("Duplicate Bitwig build SHA in builds.json: "+stockSha);
                 runtimeBuild=build;
             }
+        }
+        if(runtimeBuild==null && !selection.chosenBy().equals("SHA-256")) {
+            // No map has this jar's hash; the map was chosen by the jar's own version and revision.
+            for(Build build:builds) if(build.key.equals(selection.targetBuild())) runtimeBuild=build;
+            if(runtimeBuild!=null) System.out.println("bitwig.jar SHA-256 "+stockSha+" is in no map; using Bitwig "+
+                runtimeBuild.version+" ("+runtimeBuild.key+", map "+selection.id()+") chosen by "+selection.chosenBy());
         }
         if(runtimeBuild==null) throw new IOException("Unsupported bitwig.jar SHA-256: "+stockSha+" (fail-closed)");
         if(!selection.targetBuild().isBlank() && !selection.targetBuild().equals(runtimeBuild.key))

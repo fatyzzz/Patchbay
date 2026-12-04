@@ -5,7 +5,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.*;
 import java.util.stream.Stream;
+import java.util.zip.*;
 
 /**
  * Independent compatibility map packages installed below BML_ROOT/maps.
@@ -13,7 +15,10 @@ import java.util.stream.Stream;
  * just to add, replace, or correct a Bitwig version map.
  */
 final class MapPackCatalog {
-    record Selected(Path directory, String id, String version, String targetBuild) {}
+    /** {@code chosenBy}: "SHA-256", or how a jar that matched no map hash was matched ("revision ...", "version ..."). */
+    record Selected(Path directory, String id, String version, String targetBuild, String chosenBy) {}
+    /** What a bitwig.jar says it is; {@code platform} is null when no known windowing package is in it. */
+    record JarId(String version, String revision, String platform) {}
     private static final String SCHEMA_V1 = "bml-map-pack-v1";
     private static final String SCHEMA_V2 = "bml-map-pack-v2";
 
@@ -44,17 +49,23 @@ final class MapPackCatalog {
     }
 
     static Selected select(Path packageRoot, String actualJarSha) throws IOException {
+        return select(packageRoot, actualJarSha, null);
+    }
+
+    /** As select(root, sha), but when no map targets that hash and {@code jar} is given, the map is chosen
+     *  by what the jar says it is (see byIdentity). */
+    static Selected select(Path packageRoot, String actualJarSha, Path jar) throws IOException {
         Path maps = packageRoot.resolve("maps");
         if (!Files.exists(maps, LinkOption.NOFOLLOW_LINKS)) {
             // Transitional fallback for older BML distributions only.
             Path legacy = packageRoot.resolve("loader/compatibility");
             if (!Files.isRegularFile(legacy.resolve("builds.json")))
                 throw new IOException("No external maps/ and no legacy compatibility data");
-            return new Selected(legacy, "legacy-bundled", "legacy", "");
+            return new Selected(legacy, "legacy-bundled", "legacy", "", "SHA-256");
         }
         if (!Files.isDirectory(maps, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(maps))
             throw new IOException("Map installation root must be a real directory: " + maps);
-        ArrayList<Selected> matches = new ArrayList<>();
+        ArrayList<Selected> matches = new ArrayList<>(), valid = new ArrayList<>();
         int installed = 0;
         try (Stream<Path> dirs = Files.list(maps)) {
             for (Path dir : dirs.sorted().toList()) {
@@ -128,12 +139,15 @@ final class MapPackCatalog {
                 if (streaming && hashes.keySet().stream().noneMatch(k -> k.toString().startsWith("remap/")))
                     throw new IOException("Streaming map declares no remap file: "+dir);
                 installed++;
+                valid.add(new Selected(dir,id,version,build,""));
                 if (sha.equalsIgnoreCase(actualJarSha))
-                    matches.add(new Selected(dir,id,version,build));
+                    matches.add(new Selected(dir,id,version,build,"SHA-256"));
             }
         }
         if (installed == 0)
             throw new IOException("No map packages installed in " + maps);
+        if (matches.isEmpty() && jar != null)
+            return byIdentity(valid, actualJarSha, identify(jar));
         if (matches.size() != 1)
             throw new IOException(matches.isEmpty()
                 ? "No installed map supports bitwig.jar SHA-256 " + actualJarSha
@@ -141,11 +155,74 @@ final class MapPackCatalog {
         return matches.get(0);
     }
 
-    /** Optional offline diagnostic; normal BML preparation calls select directly. */
+    /** A jar of a build whose exact hash no map targets (a re-packed or patched bitwig.jar): the map whose
+     *  target build in builds.json has the jar's "bitwig_revision" and platform. Without one, a map whose
+     *  target build has no revision but the jar's exact version and platform, only when that version has a
+     *  patch number and exactly one map has it: an early-access 6.1 and the released 6.1 both say "6.1". */
+    static Selected byIdentity(List<Selected> packs, String jarSha, JarId jar) throws IOException {
+        String what = "bitwig.jar SHA-256 " + jarSha;
+        if (jar == null || jar.platform() == null)
+            throw new IOException("No installed map supports " + what + (jar == null ? "; the jar doesn't say which Bitwig build it is"
+                : " (Bitwig " + jar.version() + " revision " + jar.revision() + ", unknown platform)") + " (fail-closed)");
+        what += " (Bitwig " + jar.version() + " revision " + jar.revision() + ", " + jar.platform() + ")";
+        List<Selected> byRevision = new ArrayList<>(), byVersion = new ArrayList<>();
+        for (Selected p : packs) {
+            Map<String,Object> target = null;
+            try {
+                for (Object o : (List<?>) SimpleJson.object(SimpleJson.parse(Files.readString(p.directory().resolve("builds.json"),
+                        StandardCharsets.UTF_8))).get("builds")) {
+                    Map<String,Object> b = SimpleJson.object(o);
+                    if (p.targetBuild().equals(b.get("build_key"))) target = b;
+                }
+            } catch (RuntimeException ex) {
+                throw new IOException("Invalid builds.json in " + p.directory() + ": " + ex.getMessage(), ex);
+            }
+            if (target == null || !jar.platform().equalsIgnoreCase(String.valueOf(target.get("platform")))) continue;
+            String revision = String.valueOf(target.getOrDefault("bitwig_revision", ""));
+            if (revision.equalsIgnoreCase(jar.revision()))
+                byRevision.add(new Selected(p.directory(), p.id(), p.version(), p.targetBuild(), "revision " + jar.revision()));
+            else if (revision.isEmpty() && jar.version().equals(target.get("bitwig_version")))
+                byVersion.add(new Selected(p.directory(), p.id(), p.version(), p.targetBuild(), "version " + jar.version()));
+        }
+        if (byRevision.size() == 1) return byRevision.get(0);
+        if (byRevision.size() > 1) throw new IOException("Conflicting installed maps for " + what);
+        boolean patch = jar.version().matches("\\d+\\.\\d+\\.\\d+");
+        if (patch && byVersion.size() == 1) return byVersion.get(0);
+        throw new IOException("No installed map supports " + what + (byVersion.isEmpty() ? ""
+            : patch ? ": " + byVersion.size() + " maps are for version " + jar.version() + " and none names this revision"
+            : ": version " + jar.version() + " alone doesn't tell builds apart, the map's builds.json must name this revision")
+            + " (fail-closed)");
+    }
+
+    private static final Pattern STARTING = Pattern.compile("Starting application version ([^\\x00-\\x1f]+?) revision ([0-9a-f]{40})");
+    private static final String[][] WINDOWING = {{"com/bitwig/mac_windowing_system/","macos"},
+        {"com/bitwig/win32_windowing_system/","windows"},{"com/bitwig/x11_windowing_system/","linux"}};
+
+    /** What a bitwig.jar says it is: BitwigStudioMain (never obfuscated) logs "Starting application version
+     *  <V> revision <git sha>", so the string is in its constant pool; the platform is the windowing package
+     *  the jar carries. Null when the jar has no such class or string. */
+    static JarId identify(Path jar) throws IOException {
+        try (ZipFile z = new ZipFile(jar.toFile())) {
+            ZipEntry main = z.getEntry("com/bitwig/flt/app/BitwigStudioMain.class");
+            if (main == null) return null;
+            Matcher m;
+            try (var in = z.getInputStream(main)) {
+                m = STARTING.matcher(new String(in.readAllBytes(), StandardCharsets.ISO_8859_1));
+            }
+            if (!m.find()) return null;
+            String platform = null;
+            for (String[] w : WINDOWING)
+                if (platform == null && z.stream().anyMatch(e -> e.getName().startsWith(w[0]))) platform = w[1];
+            return new JarId(m.group(1), m.group(2), platform);
+        }
+    }
+
+    /** Optional offline diagnostic; normal BML preparation calls select directly. With a jar, a map is
+     *  also chosen by the jar's version and revision when no map targets its hash. */
     public static void main(String[] args) throws Exception {
-        if(args.length!=2) throw new IllegalArgumentException("Usage: MapPackCatalog <bml-root> <bitwig-jar-sha256>");
-        Selected map=select(Path.of(args[0]),args[1]);
+        if(args.length!=2 && args.length!=3) throw new IllegalArgumentException("Usage: MapPackCatalog <bml-root> <bitwig-jar-sha256> [bitwig.jar]");
+        Selected map=select(Path.of(args[0]),args[1],args.length==3?Path.of(args[2]):null);
         System.out.println("MAP_SELECTED id="+map.id()+" version="+map.version()+
-            " target="+map.targetBuild()+" directory="+map.directory());
+            " target="+map.targetBuild()+" directory="+map.directory()+(args.length==3?" chosen_by="+map.chosenBy().replace(' ','_'):""));
     }
 }
