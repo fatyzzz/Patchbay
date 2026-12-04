@@ -79,12 +79,21 @@ check /tmp/fz-ours/BML-$TAG-macos /tmp/fz-ref-ours
 #    jars equal entry by entry; only build-info.txt and cache-key.txt differ (loader version).
 #    Run the second check once more with BML_TOOLS_IN_PROCESS=0 in the env.
 
-# 6. Publish
+# 6. Publish (the upload is about 2.6 GB; run it in the background and watch the log)
 git push origin fast-prepare
 git tag $TAG && git push origin $TAG
-gh release create $TAG -R fatyzzz/Patchbay --title "Patchbay Mod Loader $TAG: fast mod preparation" \
-  --notes-file notes.md dist/fork/release/BML-$TAG-*.zip
+gh release view <previous fork tag> -R fatyzzz/Patchbay --json body -q .body > /tmp/notes.md   # then edit versions and timings
+cd dist/fork/release && nohup gh release create $TAG -R fatyzzz/Patchbay --verify-tag \
+  --title "Patchbay Mod Loader $TAG: fast mod preparation" --notes-file /tmp/notes.md BML-$TAG-*.zip > /tmp/fz-upload.log 2>&1 &
 ```
+
+## Launcher
+
+The launcher takes Patchbay from the source `shaboogen-dev/Patchbay` with the file pattern
+`BML-*-<platform>.zip` (`Sources.java`). To use this fork, that source's repo must be `fatyzzz/Patchbay`
+(same pattern). `0.36.0-dev.17-fz.1` sorts after `0.36.0-dev.17` and before `0.36.0-dev.18` in its
+`compareVersions`. The launcher does not look for map packs in this repository: it reads its automap packs
+from `fatyzzz/fatyzzz-tools` (`MAPS_URL`), and upstream's map packs are added by hand with **Import Map…**.
 
 Map packs for newer Bitwig versions stay on upstream's `maps` release; Patchbay imports them with
 **Import Map…**, so they are not copied here.
