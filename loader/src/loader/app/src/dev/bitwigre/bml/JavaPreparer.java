@@ -8,6 +8,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.*;
@@ -57,7 +58,19 @@ public final class JavaPreparer {
     /** Fields the mods add, in the active build's names. */
     private final List<AddedField> addedFields = new ArrayList<>();
     private PrepareProgress progress;
+    /** Classfile tools run in this JVM, several at once; with BML_TOOLS_IN_PROCESS=0 each runs as
+     *  its own java process, one at a time. */
+    private final boolean toolsInProcess;
+    private final ExecutorService toolThreads;
+    /** Each tool jar's class loader, loaded once per preparation. */
+    private final Map<Path,Tool> toolJars=new ConcurrentHashMap<>();
+    /** Where debug lines go: System.out as it was before tools ran in this JVM. */
+    private final PrintStream console=System.out;
+    private PrintStream savedOut,savedErr;
 
+    private record Tool(String main,java.net.URLClassLoader classes) {}
+    /** One transformed class: its tool report lines, its composition rows and its prepared file. */
+    private record Transformed(List<String> report,List<String> composition,Path out) {}
     private record Build(String key,String version,String platform,String arch,String sha) {}
     private record Physical(String kind,String clazz,String owner,String name,String descriptor) {
         String key() { return kind.equals("class") ? "class|"+clazz : kind+"|"+owner+"|"+name+"|"+descriptor; }
@@ -131,8 +144,12 @@ public final class JavaPreparer {
         this.stockJar=this.bitwigBin.resolve("bitwig.jar");
         this.environment=env;
         this.verbose="1".equals(env.get("BML_DEBUG_VERBOSE"));
+        this.toolsInProcess=!"0".equals(env.get("BML_TOOLS_IN_PROCESS"));
+        this.toolThreads=Executors.newFixedThreadPool(toolsInProcess?Runtime.getRuntime().availableProcessors():1,r->{
+            Thread t=new Thread(r,"BML tool");t.setDaemon(true);return t;
+        });
     }
-    private void debug(String s) {if(verbose) System.out.println("[BML debug +"+Duration.ofNanos(System.nanoTime()-start).toMillis()+"ms] "+s);}
+    private void debug(String s) {if(verbose) console.println("[BML debug +"+Duration.ofNanos(System.nanoTime()-start).toMillis()+"ms] "+s);}
     private static String s(Object o) {return o==null?"":String.valueOf(o);}
     private static String str(Map<String,Object> m,String key) {return s(m.get(key));}
     private static String required(Map<String,Object> m,String key,String context) {
@@ -191,6 +208,9 @@ public final class JavaPreparer {
         Files.createDirectories(p.getParent());Files.write(p,lines,StandardCharsets.UTF_8);
     }
     private void run() throws Exception {
+        try { prepare(); } finally { closeTools(); }
+    }
+    private void prepare() throws Exception {
         debug("Java preparation started; Bitwig bin: "+bitwigBin+"; mods: "+modsRoot);
         Files.createDirectories(modsRoot);
         if(!Files.isRegularFile(stockJar)) throw new IOException("Missing Bitwig JAR: "+stockJar);
@@ -231,6 +251,7 @@ public final class JavaPreparer {
         progress.helpersMerged();
         progress.stage("transforms");
         applyTransforms();
+        closeTools();
         progress.stage("verify");
         deepVerify();
         progress.stage("linkage");
@@ -1077,6 +1098,9 @@ public final class JavaPreparer {
         matcher.appendTail(result);
         return result.toString();
     }
+    private Path remappedHelper(Mod m) {
+        return work.resolve("helper-remapped-"+m.id+".jar");
+    }
     /** Per-mod inherited/lookup-owner member translations augment direct class-declaration maps. */
     private Path writeHelperOverrides(Mod m) throws IOException {
         Path output=work.resolve("helper-map-"+m.id+".tsv");
@@ -1266,6 +1290,21 @@ public final class JavaPreparer {
         try(ZipFile vendor=new ZipFile(stockJar.toFile())) {
             vendor.stream().map(ZipEntry::getName).filter(x->x.endsWith(".class")).forEach(vendorClasses::add);
         }
+        // Each mod's helper is remapped on its own, so the remaps run at once; the merge below
+        // takes their results in mod order, as it would one by one.
+        Path tool=loader.resolve("tools/bitwig-helper-remapper.jar");
+        Map<String,Future<List<String>>> remaps=new HashMap<>();
+        for(Mod m:mods) {
+            if(m.helperJar==null||m.sourceKey.equals(runtimeBuild.key)||!Files.isRegularFile(helperRemapMap(m)))continue;
+            if(!Files.isRegularFile(tool))throw new IOException("Missing helper remapper tool: "+tool);
+            Path report=runtime.resolve("helper-remap-"+m.id+".txt");
+            Path overrides=writeHelperOverrides(m);
+            List<String> cmd=new ArrayList<>();
+            add(cmd,chosenJava(),
+                "-jar",tool.toString(),m.helperJar.toString(),remappedHelper(m).toString(),
+                helperRemapMap(m).toString(),overrides.toString(),report.toString(),m.id);
+            remaps.put(m.id,toolThreads.submit(()->exec(cmd,"Helper bytecode remap "+m.id)));
+        }
         try(ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(runtime.resolve("helper.jar")))) {
             // BML's own mod API (bml.api.Bml and the mod kit's annotations) comes first, so every mod
             // can call it without shipping it; a mod that ships these classes collides below.
@@ -1286,17 +1325,9 @@ public final class JavaPreparer {
                 debug("Merging helper for "+m.id);
                 long modStart=System.nanoTime();
                 Path preparedHelper=m.helperJar;
-                if(!m.sourceKey.equals(runtimeBuild.key)&&Files.isRegularFile(helperRemapMap(m))) {
-                    Path tool=loader.resolve("tools/bitwig-helper-remapper.jar");
-                    if(!Files.isRegularFile(tool))throw new IOException("Missing helper remapper tool: "+tool);
-                    preparedHelper=work.resolve("helper-remapped-"+m.id+".jar");
-                    Path report=runtime.resolve("helper-remap-"+m.id+".txt");
-                    Path overrides=writeHelperOverrides(m);
-                    List<String> cmd=new ArrayList<>();
-                    add(cmd,chosenJava(),
-                        "-jar",tool.toString(),m.helperJar.toString(),preparedHelper.toString(),
-                        helperRemapMap(m).toString(),overrides.toString(),report.toString(),m.id);
-                    helperRemapReport.addAll(exec(cmd,"Helper bytecode remap "+m.id));
+                if(remaps.containsKey(m.id)) {
+                    helperRemapReport.addAll(result(remaps.get(m.id)));
+                    preparedHelper=remappedHelper(m);
                 }
                 try(ZipFile in=new ZipFile(preparedHelper.toFile())) {
                     Enumeration<? extends ZipEntry> entries=in.entries();
@@ -1333,14 +1364,31 @@ public final class JavaPreparer {
         Path other=contents.resolve("PlugIns/JavaVM-"+(arm?"x64":"arm64")+".bundle/Contents/Home/bin/java");
         return Files.isRegularFile(first)||!Files.isRegularFile(other)?first:other;
     }
+    /** A task's result once it is done; its failure is thrown as the task threw it. */
+    private static <T> T result(Future<T> task) throws Exception {
+        try {
+            return task.get();
+        } catch(ExecutionException ex) {
+            if(ex.getCause() instanceof Exception e)throw e;
+            if(ex.getCause() instanceof Error e)throw e;
+            throw ex;
+        }
+    }
+    /** Stops the tool threads, puts System.out and System.err back and closes the tools' class loaders. */
+    private synchronized void closeTools() throws IOException {
+        toolThreads.shutdownNow();
+        if(savedOut!=null) {System.setOut(savedOut);System.setErr(savedErr);savedOut=savedErr=null;}
+        for(Tool tool:toolJars.values())tool.classes().close();
+        toolJars.clear();
+    }
     private List<String> exec(List<String> argv,String context) throws Exception {
-        if(argv.size()>=3 && argv.get(0).equals(chosenJava()) && argv.get(1).equals("-jar"))
+        if(toolsInProcess && argv.size()>=3 && argv.get(0).equals(chosenJava()) && argv.get(1).equals("-jar"))
             return runTool(Path.of(argv.get(2)),argv.subList(3,argv.size()),context);
         ProcessBuilder pb=new ProcessBuilder(argv).redirectErrorStream(true);
         Process p=pb.start();
         List<String> output=new ArrayList<>();
         try(BufferedReader r=new BufferedReader(new InputStreamReader(p.getInputStream(),StandardCharsets.UTF_8))) {
-            String line;while((line=r.readLine())!=null) {output.add(line);if(verbose)System.out.println("[BML tool] "+line);}
+            String line;while((line=r.readLine())!=null) {output.add(line);if(verbose)console.println("[BML tool] "+line);}
         }
         int code=p.waitFor();
         if(code!=0)throw new IOException(context+" failed (exit "+code+"):\n"+String.join("\n",output));
@@ -1349,42 +1397,67 @@ public final class JavaPreparer {
     /** Runs a classfile tool ("java -jar tool args") inside this JVM instead: the same JDK, the
      *  same arguments and the same output, without starting a process. Starting a JVM costs
      *  about a second on Windows, mostly before Java runs, and preparation runs a tool per hook,
-     *  so that was nearly all of its time. Each run gets a fresh class loader (nothing a tool
-     *  keeps in static fields reaches the next run), and a tool's own failure is reported like
-     *  an exception in its own JVM. A tool with a static run(String[]) is called through it, so
-     *  it can refuse by throwing instead of System.exit. */
+     *  so that was nearly all of its time. Each tool jar is loaded once per preparation, so the
+     *  JIT's work and what a tool caches in static fields (the remapper's parsed maps, the
+     *  widener's class hierarchy) carry over to its next run; the tools keep no other state, so
+     *  several can run at once. A tool's own failure is reported like an exception in its own
+     *  JVM. A tool with a static run(String[]) is called through it, so it can refuse by
+     *  throwing instead of System.exit. */
     private List<String> runTool(Path jar,List<String> args,String context) throws Exception {
-        String main;
-        try(java.util.jar.JarFile j=new java.util.jar.JarFile(jar.toFile())) {
-            main=j.getManifest().getMainAttributes().getValue(java.util.jar.Attributes.Name.MAIN_CLASS);
+        Tool tool=toolJars.get(jar);
+        if(tool==null) {
+            String main;
+            try(java.util.jar.JarFile j=new java.util.jar.JarFile(jar.toFile())) {
+                main=j.getManifest().getMainAttributes().getValue(java.util.jar.Attributes.Name.MAIN_CLASS);
+            }
+            if(main==null)throw new IOException("Tool has no Main-Class: "+jar);
+            Tool loaded=new Tool(main,new java.net.URLClassLoader(new java.net.URL[]{jar.toUri().toURL()},ClassLoader.getPlatformClassLoader()));
+            tool=toolJars.putIfAbsent(jar,loaded);
+            if(tool==null)tool=loaded;
+            else loaded.classes().close();
         }
-        if(main==null)throw new IOException("Tool has no Main-Class: "+jar);
+        captureToolOutput();
         ByteArrayOutputStream buffer=new ByteArrayOutputStream();
         PrintStream capture=new PrintStream(buffer,true,StandardCharsets.UTF_8);
-        PrintStream out=System.out,err=System.err;
         Throwable failure=null;
-        try(java.net.URLClassLoader classes=new java.net.URLClassLoader(new java.net.URL[]{jar.toUri().toURL()},ClassLoader.getPlatformClassLoader())) {
-            System.setOut(capture);System.setErr(capture);
-            try {
-                Class<?> tool=Class.forName(main,true,classes);
-                java.lang.reflect.Method entry;
-                try { entry=tool.getMethod("run",String[].class); }
-                catch(NoSuchMethodException ex) { entry=tool.getMethod("main",String[].class); }
-                entry.invoke(null,(Object)args.toArray(String[]::new));
-            } catch(java.lang.reflect.InvocationTargetException ex) {
-                failure=ex.getCause();
-            } catch(ReflectiveOperationException|LinkageError ex) {
-                failure=ex;
-            } finally {
-                System.setOut(out);System.setErr(err);
-            }
+        ToolOutput.CAPTURE.set(buffer);
+        try {
+            Class<?> main=Class.forName(tool.main(),true,tool.classes());
+            java.lang.reflect.Method entry;
+            try { entry=main.getMethod("run",String[].class); }
+            catch(NoSuchMethodException ex) { entry=main.getMethod("main",String[].class); }
+            entry.invoke(null,(Object)args.toArray(String[]::new));
+        } catch(java.lang.reflect.InvocationTargetException ex) {
+            failure=ex.getCause();
+        } catch(ReflectiveOperationException|LinkageError ex) {
+            failure=ex;
+        } finally {
+            ToolOutput.CAPTURE.remove();
         }
         if(failure!=null)failure.printStackTrace(capture);
         capture.flush();
         List<String> output=new BufferedReader(new StringReader(buffer.toString(StandardCharsets.UTF_8))).lines().toList();
-        if(verbose)for(String line:output)System.out.println("[BML tool] "+line);
+        if(verbose)for(String line:output)console.println("[BML tool] "+line);
         if(failure!=null)throw new IOException(context+" failed:\n"+String.join("\n",output));
         return output;
+    }
+    /** Sends System.out and System.err to ToolOutput from the first tool run in this JVM until closeTools. */
+    private synchronized void captureToolOutput() {
+        if(savedOut!=null)return;
+        savedOut=System.out;savedErr=System.err;
+        System.setOut(new PrintStream(new ToolOutput(savedOut),true,StandardCharsets.UTF_8));
+        System.setErr(new PrintStream(new ToolOutput(savedErr),true,StandardCharsets.UTF_8));
+    }
+    /** System.out or System.err while tools run in this JVM: what a thread writes while it runs a
+     *  tool goes to that run's output, anything else to the stream it replaced. */
+    private static final class ToolOutput extends OutputStream {
+        static final ThreadLocal<OutputStream> CAPTURE=new ThreadLocal<>();
+        private final OutputStream other;
+        ToolOutput(OutputStream other) {this.other=other;}
+        private OutputStream target() {OutputStream c=CAPTURE.get();return c==null?other:c;}
+        @Override public void write(int b) throws IOException {target().write(b);}
+        @Override public void write(byte[] b,int off,int len) throws IOException {target().write(b,off,len);}
+        @Override public void flush() throws IOException {target().flush();}
     }
     private static void add(List<String> into,String... strings) {Collections.addAll(into,strings);}
     private static List<String> invokeDescriptorParameters(String desc) {
@@ -1430,155 +1503,169 @@ public final class JavaPreparer {
             String stem=classFileStem(owner),prior=stems.putIfAbsent(stem.toLowerCase(Locale.ROOT),owner);
             if(prior!=null)throw new IOException("Transformed classes "+prior+" and "+owner+" would share the file name "+stem+". Refusing unsafe overlay.");
         }
-        for(var ent:owners.entrySet()) {
-            String owner=ent.getKey(),stem=classFileStem(owner);Path current=null;
-            // A "returns": "all" hook moves its method's body into a new method, so it goes after every other hook on
-            // the class: those patch the body where they expect it. A class without one keeps the plain order.
-            List<Hook> transforms=ent.getValue().stream().sorted(Comparator.comparing((Hook h)->h.allReturns).thenComparingInt(h->h.applySequence)).toList();
-            // Which call each REPLACE_INVOKE means, numbered in the original method. A mod's occurrence
-            // counts the calls left after that mod's own earlier hooks; other mods' hooks don't move it.
-            Map<String,TreeSet<Integer>> takenByMod=new HashMap<>();
-            for(Hook h:transforms)if(h.transform.equals("REPLACE_INVOKE")) {
-                TreeSet<Integer> taken=takenByMod.computeIfAbsent(h.mod.id+"|"+h.invokeKey(),k->new TreeSet<>());
-                h.originalCall=h.occurrence;
-                for(int call:taken)if(call<=h.originalCall)h.originalCall++;
-                taken.add(h.originalCall);
-            }
-            // Identify original invocation-site collisions before transforming the class.
-            // Only the exact static, result-accumulator pattern is currently composable.
-            // Hooks must be adjacent in the declared physical-class application order;
-            // we must not silently move intervening transforms across a replacement.
-            Map<String,List<Hook>> invokeSites=new LinkedHashMap<>();
-            for(Hook h:transforms)if(h.transform.equals("REPLACE_INVOKE")) {
-                String site=h.invokeKey()+"|"+h.originalCall;
-                invokeSites.computeIfAbsent(site,k->new ArrayList<>()).add(h);
-            }
-            Map<Hook,List<Hook>> chainStarts=new IdentityHashMap<>();
-            Set<Hook> chainedFollowers=Collections.newSetFromMap(new IdentityHashMap<>());
-            for(var site:invokeSites.entrySet()) {
-                List<Hook> same=site.getValue();
-                if(same.size()<2)continue;
-                // These hooks are all from different mods: one mod's hooks never share a call, because
-                // its occurrence=1 used twice means two calls (Previous and Next controls, say).
-                Hook first=same.get(0);
-                int start=transforms.indexOf(first);
-                for(int i=0;i<same.size();i++) {
-                    Hook h=same.get(i);
-                    if(start+i>=transforms.size()||transforms.get(start+i)!=h)
-                        throw new IOException("Conflicting REPLACE_INVOKE at "+site.getKey()+": hooks must be contiguous; "+
-                            same.stream().map(Hook::identity).collect(Collectors.joining(", ")));
-                    if(!h.matchOpcode.equals("INVOKESTATIC")||!invokeBridgeCanChain(first.matchDescriptor,h.bridgeDescriptor))
-                        throw new IOException("Unsafe REPLACE_INVOKE overlap at "+site.getKey()+" between "+
-                            same.stream().map(Hook::identity).collect(Collectors.joining(", "))+
-                            ": composition requires INVOKESTATIC, exact return and arguments identical or widened only to java.lang.Object. No mod was silently dropped.");
-                }
-                chainStarts.put(first,same);
-                for(int i=1;i<same.size();i++)chainedFollowers.add(same.get(i));
-                debug("Composing overlapping REPLACE_INVOKE "+site.getKey()+": "+
-                    same.stream().map(Hook::identity).collect(Collectors.joining(" -> ")));
-            }
-            // The patcher counts the calls still in the class, so each hook is translated from its
-            // original call to its place among those: minus the earlier calls already replaced.
-            Map<String,TreeSet<Integer>> replaced=new HashMap<>();
-            int idx=0;
-            for(Hook h:transforms) {
-                if(chainedFollowers.contains(h))continue;
-                String context="Transform "+h.identity();
-                Path tmp=work.resolve(stem+"."+(++idx)+".class");
-                List<String> cmd=new ArrayList<>();add(cmd,chosenJava(),"-jar");
-                if(h.transform.equals("ADD_METHOD")) {
-                    cmd.add(tools.resolve("bitwig-add-method-patcher.jar").toString());
-                    if(current==null)add(cmd,"patch-jar",stockJar.toString(),h.ownerJar,tmp.toString());
-                    else add(cmd,"patch-class",current.toString(),stockJar.toString(),tmp.toString());
-                    add(cmd,h.method,h.descriptor,h.bodyTemplate,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
-                    if(!h.argsCsv.isBlank())cmd.add(h.argsCsv);
-                }else if(h.transform.equals("REORDER_NATIVE_COMMANDER")) {
-                    cmd.add(tools.resolve("bitwig-invoke-replacer.jar").toString());
-                    add(cmd,current==null?"reorder-jar":"reorder-class",
-                        current==null?stockJar.toString():current.toString(),current==null?h.ownerJar:"-",tmp.toString(),
-                        h.method,h.descriptor);
-                }else if(h.transform.equals("REPLACE_INVOKE")) {
-                    cmd.add(tools.resolve("bitwig-invoke-replacer.jar").toString());
-                    TreeSet<Integer> gone=replaced.computeIfAbsent(h.invokeKey(),k->new TreeSet<>());
-                    int remaining=h.originalCall-gone.headSet(h.originalCall).size();
-                    context+=" (occurrence "+h.occurrence+" is call "+h.originalCall+" of "+h.matchOwner+"."+h.matchMethod+h.matchDescriptor+
-                        " in the original "+h.ownerDot+"."+h.method+h.descriptor+"; hooks have replaced "+gone.size()+" of those calls so far)";
-                    gone.add(h.originalCall);
-                    List<Hook> chain=chainStarts.get(h);
-                    add(cmd,(chain==null?"patch-":"chain-")+(current==null?"jar":"class"),
-                        current==null?stockJar.toString():current.toString(),current==null?h.ownerJar:"-",tmp.toString(),
-                        h.method,h.descriptor,h.matchOpcode,h.matchOwner,h.matchMethod,h.matchDescriptor,Integer.toString(remaining));
-                    if(chain==null)add(cmd,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
-                    else for(Hook bridge:chain)add(cmd,bridge.helperClass,bridge.bridgeMethod,bridge.bridgeDescriptor);
-                }else {
-                    boolean entry=h.transform.equals("INSERT_AT_ENTRY"),fin=h.transform.equals("INSERT_BEFORE_FINAL_RETURN");
-                    cmd.add(tools.resolve(entry?"bitwig-typed-local-patcher.jar":"bitwig-mod-preparer.jar").toString());
-                    String suffix=(entry?"entry":fin?"final":"wrap-object")+(h.allReturns?"-all":"");
-                    add(cmd,current==null?"patch-jar-"+suffix:"patch-class-"+suffix,current==null?stockJar.toString():current.toString());
-                    if(current==null)cmd.add(h.ownerJar);
-                    add(cmd,tmp.toString(),h.method,h.descriptor,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
-                    if(!h.argsCsv.isBlank())cmd.add(h.argsCsv);
-                }
-                debug("Patching "+h.identity()+" "+h.transform+(h.allReturns?" (every return)":"")+" "+h.physicalKey());
-                long toolStart=System.nanoTime();
-                patchReport.addAll(exec(cmd,context));
-                progress.hookDone(h.mod.id,System.nanoTime()-toolStart);
-                composition.add(String.join(TSV, Integer.toString(h.applySequence),Integer.toString(h.sequence),h.entryOrder==0?"":Integer.toString(h.entryOrder),
-                    h.mod.id,h.id,h.target,h.ownerDot,h.method,h.descriptor,h.transform+(h.allReturns?" returns=all":""),String.join(";",h.before),String.join(";",h.after),
-                    h.methodFrom,h.bodyTemplate,h.helperClass+"."+h.bridgeMethod+h.bridgeDescriptor,h.argsCsv,h.matchOpcode,h.matchTarget,
-                    h.matchOwner,h.matchMethod,h.matchDescriptor,Integer.toString(h.occurrence),h.originalCall==0?"":Integer.toString(h.originalCall)));
-                List<Hook> completedChain=chainStarts.get(h);
-                if(completedChain!=null)for(int j=1;j<completedChain.size();j++) {
-                    Hook follower=completedChain.get(j);
-                    progress.hookDone(follower.mod.id,0);
-                    patchReport.add("INVOKE_CHAIN"+TSV+follower.identity()+TSV+"composed after "+h.identity());
-                    composition.add(String.join(TSV,Integer.toString(follower.applySequence),Integer.toString(follower.sequence),"",
-                        follower.mod.id,follower.id,follower.target,follower.ownerDot,follower.method,follower.descriptor,follower.transform,
-                        "","",follower.methodFrom,follower.bodyTemplate,
-                        follower.helperClass+"."+follower.bridgeMethod+follower.bridgeDescriptor,follower.argsCsv,
-                        follower.matchOpcode,follower.matchTarget,follower.matchOwner,follower.matchMethod,
-                        follower.matchDescriptor,Integer.toString(follower.occurrence),Integer.toString(follower.originalCall)));
-                }
-                current=tmp;
-            }
-            List<AddedField> added=addedFields.stream().filter(f->dot(f.owner()).equals(owner)).toList();
-            if(!added.isEmpty()) {
-                // After every hook, so the patchers above see Bitwig's own class.
-                Path tmp=work.resolve(stem+".fields.class");
-                List<String> cmd=new ArrayList<>();
-                add(cmd,chosenJava(),"-jar",tools.resolve("bitwig-field-adder.jar").toString());
-                if(current==null)add(cmd,"add-jar",stockJar.toString(),owner.replace('.','/'),tmp.toString());
-                else add(cmd,"add-class",current.toString(),tmp.toString());
-                for(AddedField f:added)cmd.add(f.name()+":"+f.descriptor());
-                long toolStart=System.nanoTime();
-                patchReport.addAll(exec(cmd,"Add fields to "+owner));
-                progress.step(null,System.nanoTime()-toolStart);
-                for(AddedField f:added)composition.add(String.join(TSV,"","","",f.mod().id,f.id(),f.target(),owner,f.name(),f.descriptor(),"ADD_FIELD",
-                    "","","","","","","","","","","","",""));
-                current=tmp;
-            }
-            Set<String> open=opens.get(owner);
-            if(open!=null) {
-                // Access flags only, after every hook, so the patchers above see Bitwig's own class.
-                Path tmp=work.resolve(stem+".open.class");
-                List<String> cmd=new ArrayList<>();
-                add(cmd,chosenJava(),"-jar",tools.resolve("bitwig-access-widener.jar").toString());
-                if(current==null)add(cmd,"widen-jar",stockJar.toString(),owner.replace('.','/'),tmp.toString());
-                else add(cmd,"widen-class",current.toString(),stockJar.toString(),tmp.toString());
-                cmd.addAll(open);
-                String by=mods.stream().filter(m->m.opens.stream().anyMatch(l->owner.equals(dot(openOwner(m,l))))).map(m->m.id).collect(Collectors.joining(","));
-                debug("Opening "+owner+" "+open+" for "+by);
-                long toolStart=System.nanoTime();
-                patchReport.addAll(exec(cmd,"Open "+owner+" for "+by));
-                progress.step(null,System.nanoTime()-toolStart);
-                current=tmp;
-            }
-            Path out=replacements.resolve(stem+".class");
-            Files.copy(current,out,StandardCopyOption.REPLACE_EXISTING);
-            replacementRows.add(owner+TSV+out.toAbsolutePath().normalize());
-            replacementFiles.put(owner.replace('.','/')+".class",out);
+        // Each class is patched on its own, its tools one after another; the classes are patched
+        // at once and their reports taken in class order, as they would come one by one.
+        List<Future<Transformed>> transformed=new ArrayList<>();
+        for(var ent:owners.entrySet())transformed.add(toolThreads.submit(()->transform(ent.getKey(),ent.getValue(),tools)));
+        int i=0;
+        for(String owner:owners.keySet()) {
+            Transformed t=result(transformed.get(i++));
+            patchReport.addAll(t.report());
+            composition.addAll(t.composition());
+            replacementRows.add(owner+TSV+t.out().toAbsolutePath().normalize());
+            replacementFiles.put(owner.replace('.','/')+".class",t.out());
         }
         debug("Composed "+hooks.size()+" transforms into "+replacementRows.size()+" replacement classes");
+    }
+    /** Applies every hook, added field and opening on one Bitwig class, in order, and writes its replacement class. */
+    private Transformed transform(String owner,List<Hook> ownerHooks,Path tools) throws Exception {
+        // This class's own report lines and composition rows; applyTransforms adds them in class order.
+        List<String> patchReport=new ArrayList<>(),composition=new ArrayList<>();
+        String stem=classFileStem(owner);Path current=null;
+        // A "returns": "all" hook moves its method's body into a new method, so it goes after every other hook on
+        // the class: those patch the body where they expect it. A class without one keeps the plain order.
+        List<Hook> transforms=ownerHooks.stream().sorted(Comparator.comparing((Hook h)->h.allReturns).thenComparingInt(h->h.applySequence)).toList();
+        // Which call each REPLACE_INVOKE means, numbered in the original method. A mod's occurrence
+        // counts the calls left after that mod's own earlier hooks; other mods' hooks don't move it.
+        Map<String,TreeSet<Integer>> takenByMod=new HashMap<>();
+        for(Hook h:transforms)if(h.transform.equals("REPLACE_INVOKE")) {
+            TreeSet<Integer> taken=takenByMod.computeIfAbsent(h.mod.id+"|"+h.invokeKey(),k->new TreeSet<>());
+            h.originalCall=h.occurrence;
+            for(int call:taken)if(call<=h.originalCall)h.originalCall++;
+            taken.add(h.originalCall);
+        }
+        // Identify original invocation-site collisions before transforming the class.
+        // Only the exact static, result-accumulator pattern is currently composable.
+        // Hooks must be adjacent in the declared physical-class application order;
+        // we must not silently move intervening transforms across a replacement.
+        Map<String,List<Hook>> invokeSites=new LinkedHashMap<>();
+        for(Hook h:transforms)if(h.transform.equals("REPLACE_INVOKE")) {
+            String site=h.invokeKey()+"|"+h.originalCall;
+            invokeSites.computeIfAbsent(site,k->new ArrayList<>()).add(h);
+        }
+        Map<Hook,List<Hook>> chainStarts=new IdentityHashMap<>();
+        Set<Hook> chainedFollowers=Collections.newSetFromMap(new IdentityHashMap<>());
+        for(var site:invokeSites.entrySet()) {
+            List<Hook> same=site.getValue();
+            if(same.size()<2)continue;
+            // These hooks are all from different mods: one mod's hooks never share a call, because
+            // its occurrence=1 used twice means two calls (Previous and Next controls, say).
+            Hook first=same.get(0);
+            int start=transforms.indexOf(first);
+            for(int i=0;i<same.size();i++) {
+                Hook h=same.get(i);
+                if(start+i>=transforms.size()||transforms.get(start+i)!=h)
+                    throw new IOException("Conflicting REPLACE_INVOKE at "+site.getKey()+": hooks must be contiguous; "+
+                        same.stream().map(Hook::identity).collect(Collectors.joining(", ")));
+                if(!h.matchOpcode.equals("INVOKESTATIC")||!invokeBridgeCanChain(first.matchDescriptor,h.bridgeDescriptor))
+                    throw new IOException("Unsafe REPLACE_INVOKE overlap at "+site.getKey()+" between "+
+                        same.stream().map(Hook::identity).collect(Collectors.joining(", "))+
+                        ": composition requires INVOKESTATIC, exact return and arguments identical or widened only to java.lang.Object. No mod was silently dropped.");
+            }
+            chainStarts.put(first,same);
+            for(int i=1;i<same.size();i++)chainedFollowers.add(same.get(i));
+            debug("Composing overlapping REPLACE_INVOKE "+site.getKey()+": "+
+                same.stream().map(Hook::identity).collect(Collectors.joining(" -> ")));
+        }
+        // The patcher counts the calls still in the class, so each hook is translated from its
+        // original call to its place among those: minus the earlier calls already replaced.
+        Map<String,TreeSet<Integer>> replaced=new HashMap<>();
+        int idx=0;
+        for(Hook h:transforms) {
+            if(chainedFollowers.contains(h))continue;
+            String context="Transform "+h.identity();
+            Path tmp=work.resolve(stem+"."+(++idx)+".class");
+            List<String> cmd=new ArrayList<>();add(cmd,chosenJava(),"-jar");
+            if(h.transform.equals("ADD_METHOD")) {
+                cmd.add(tools.resolve("bitwig-add-method-patcher.jar").toString());
+                if(current==null)add(cmd,"patch-jar",stockJar.toString(),h.ownerJar,tmp.toString());
+                else add(cmd,"patch-class",current.toString(),stockJar.toString(),tmp.toString());
+                add(cmd,h.method,h.descriptor,h.bodyTemplate,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
+                if(!h.argsCsv.isBlank())cmd.add(h.argsCsv);
+            }else if(h.transform.equals("REORDER_NATIVE_COMMANDER")) {
+                cmd.add(tools.resolve("bitwig-invoke-replacer.jar").toString());
+                add(cmd,current==null?"reorder-jar":"reorder-class",
+                    current==null?stockJar.toString():current.toString(),current==null?h.ownerJar:"-",tmp.toString(),
+                    h.method,h.descriptor);
+            }else if(h.transform.equals("REPLACE_INVOKE")) {
+                cmd.add(tools.resolve("bitwig-invoke-replacer.jar").toString());
+                TreeSet<Integer> gone=replaced.computeIfAbsent(h.invokeKey(),k->new TreeSet<>());
+                int remaining=h.originalCall-gone.headSet(h.originalCall).size();
+                context+=" (occurrence "+h.occurrence+" is call "+h.originalCall+" of "+h.matchOwner+"."+h.matchMethod+h.matchDescriptor+
+                    " in the original "+h.ownerDot+"."+h.method+h.descriptor+"; hooks have replaced "+gone.size()+" of those calls so far)";
+                gone.add(h.originalCall);
+                List<Hook> chain=chainStarts.get(h);
+                add(cmd,(chain==null?"patch-":"chain-")+(current==null?"jar":"class"),
+                    current==null?stockJar.toString():current.toString(),current==null?h.ownerJar:"-",tmp.toString(),
+                    h.method,h.descriptor,h.matchOpcode,h.matchOwner,h.matchMethod,h.matchDescriptor,Integer.toString(remaining));
+                if(chain==null)add(cmd,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
+                else for(Hook bridge:chain)add(cmd,bridge.helperClass,bridge.bridgeMethod,bridge.bridgeDescriptor);
+            }else {
+                boolean entry=h.transform.equals("INSERT_AT_ENTRY"),fin=h.transform.equals("INSERT_BEFORE_FINAL_RETURN");
+                cmd.add(tools.resolve(entry?"bitwig-typed-local-patcher.jar":"bitwig-mod-preparer.jar").toString());
+                String suffix=(entry?"entry":fin?"final":"wrap-object")+(h.allReturns?"-all":"");
+                add(cmd,current==null?"patch-jar-"+suffix:"patch-class-"+suffix,current==null?stockJar.toString():current.toString());
+                if(current==null)cmd.add(h.ownerJar);
+                add(cmd,tmp.toString(),h.method,h.descriptor,h.helperClass,h.bridgeMethod,h.bridgeDescriptor);
+                if(!h.argsCsv.isBlank())cmd.add(h.argsCsv);
+            }
+            debug("Patching "+h.identity()+" "+h.transform+(h.allReturns?" (every return)":"")+" "+h.physicalKey());
+            long toolStart=System.nanoTime();
+            patchReport.addAll(exec(cmd,context));
+            progress.hookDone(h.mod.id,System.nanoTime()-toolStart);
+            composition.add(String.join(TSV, Integer.toString(h.applySequence),Integer.toString(h.sequence),h.entryOrder==0?"":Integer.toString(h.entryOrder),
+                h.mod.id,h.id,h.target,h.ownerDot,h.method,h.descriptor,h.transform+(h.allReturns?" returns=all":""),String.join(";",h.before),String.join(";",h.after),
+                h.methodFrom,h.bodyTemplate,h.helperClass+"."+h.bridgeMethod+h.bridgeDescriptor,h.argsCsv,h.matchOpcode,h.matchTarget,
+                h.matchOwner,h.matchMethod,h.matchDescriptor,Integer.toString(h.occurrence),h.originalCall==0?"":Integer.toString(h.originalCall)));
+            List<Hook> completedChain=chainStarts.get(h);
+            if(completedChain!=null)for(int j=1;j<completedChain.size();j++) {
+                Hook follower=completedChain.get(j);
+                progress.hookDone(follower.mod.id,0);
+                patchReport.add("INVOKE_CHAIN"+TSV+follower.identity()+TSV+"composed after "+h.identity());
+                composition.add(String.join(TSV,Integer.toString(follower.applySequence),Integer.toString(follower.sequence),"",
+                    follower.mod.id,follower.id,follower.target,follower.ownerDot,follower.method,follower.descriptor,follower.transform,
+                    "","",follower.methodFrom,follower.bodyTemplate,
+                    follower.helperClass+"."+follower.bridgeMethod+follower.bridgeDescriptor,follower.argsCsv,
+                    follower.matchOpcode,follower.matchTarget,follower.matchOwner,follower.matchMethod,
+                    follower.matchDescriptor,Integer.toString(follower.occurrence),Integer.toString(follower.originalCall)));
+            }
+            current=tmp;
+        }
+        List<AddedField> added=addedFields.stream().filter(f->dot(f.owner()).equals(owner)).toList();
+        if(!added.isEmpty()) {
+            // After every hook, so the patchers above see Bitwig's own class.
+            Path tmp=work.resolve(stem+".fields.class");
+            List<String> cmd=new ArrayList<>();
+            add(cmd,chosenJava(),"-jar",tools.resolve("bitwig-field-adder.jar").toString());
+            if(current==null)add(cmd,"add-jar",stockJar.toString(),owner.replace('.','/'),tmp.toString());
+            else add(cmd,"add-class",current.toString(),tmp.toString());
+            for(AddedField f:added)cmd.add(f.name()+":"+f.descriptor());
+            long toolStart=System.nanoTime();
+            patchReport.addAll(exec(cmd,"Add fields to "+owner));
+            progress.step(null,System.nanoTime()-toolStart);
+            for(AddedField f:added)composition.add(String.join(TSV,"","","",f.mod().id,f.id(),f.target(),owner,f.name(),f.descriptor(),"ADD_FIELD",
+                "","","","","","","","","","","","",""));
+            current=tmp;
+        }
+        Set<String> open=opens.get(owner);
+        if(open!=null) {
+            // Access flags only, after every hook, so the patchers above see Bitwig's own class.
+            Path tmp=work.resolve(stem+".open.class");
+            List<String> cmd=new ArrayList<>();
+            add(cmd,chosenJava(),"-jar",tools.resolve("bitwig-access-widener.jar").toString());
+            if(current==null)add(cmd,"widen-jar",stockJar.toString(),owner.replace('.','/'),tmp.toString());
+            else add(cmd,"widen-class",current.toString(),stockJar.toString(),tmp.toString());
+            cmd.addAll(open);
+            String by=mods.stream().filter(m->m.opens.stream().anyMatch(l->owner.equals(dot(openOwner(m,l))))).map(m->m.id).collect(Collectors.joining(","));
+            debug("Opening "+owner+" "+open+" for "+by);
+            long toolStart=System.nanoTime();
+            patchReport.addAll(exec(cmd,"Open "+owner+" for "+by));
+            progress.step(null,System.nanoTime()-toolStart);
+            current=tmp;
+        }
+        Path out=replacements.resolve(stem+".class");
+        Files.copy(current,out,StandardCopyOption.REPLACE_EXISTING);
+        return new Transformed(patchReport,composition,out);
     }
     private static String openOwner(Mod m,String local) {
         Physical t=target(m,local,"opens").target();
