@@ -2,6 +2,13 @@
 
 Changes to Patchbay Mod Loader, newest first. Mods have their own notes on the [Mods releases page](https://github.com/shaboogen-dev/Mods/releases). Versions before 0.36.0-dev.13 were test builds; their notes are on the [releases page](https://github.com/shaboogen-dev/Patchbay/releases).
 
+## 0.36.0-dev.17-fz.1 (4 Dec 2026, fork fatyzzz/Patchbay)
+
+### Changed
+
+- **Faster preparation:** a cold Load of 64 mods takes about 7 s instead of about 37 s (macOS, Apple silicon). The classfile tools keep their parsed remap map and Bitwig class hierarchy between runs, each tool jar is loaded once per preparation, and helper remaps and class transforms run in parallel. Results are collected in the same order, so the prepared runtime and the reports are byte for byte the same as 0.36.0-dev.17's. `BML_TOOLS_IN_PROCESS=0` runs every tool as its own Java process, one at a time, as a fallback.
+- Otherwise the same as 0.36.0-dev.17.
+
 ## 0.36.0-dev.17 (20 Nov 2026)
 
 ### Added
