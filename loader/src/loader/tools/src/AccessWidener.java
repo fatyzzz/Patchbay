@@ -13,6 +13,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -33,6 +34,9 @@ import java.util.zip.ZipFile;
  */
 public final class AccessWidener {
     private static final int PUBLIC = 0x0001, PRIVATE = 0x0002, PROTECTED = 0x0004, STATIC = 0x0008;
+    /** Hierarchies by jar. The preparer runs this tool for many classes in one JVM, and reading every
+     *  class of bitwig.jar takes about half a second each time; a built hierarchy is only read. */
+    private static final Map<Path, Hierarchy> HIERARCHIES = new ConcurrentHashMap<>();
 
     private AccessWidener() {
     }
@@ -166,13 +170,27 @@ public final class AccessWidener {
             int flags = u2(out, member[0]);
             boolean virtual = !field && (flags & (STATIC | PUBLIC | PROTECTED)) == 0 && !parts[1].equals("<init>");
             if (virtual) {
-                if (hierarchy == null) hierarchy = new Hierarchy(jar);
+                if (hierarchy == null) hierarchy = hierarchy(jar);
                 hierarchy.check(p.name, parts[1], parts[2], (flags & PRIVATE) != 0);
             }
             open(out, member[0]);
             System.out.println("WIDENED " + (field ? "field " : "method ") + p.name + "." + parts[1] + parts[2]);
         }
         return out;
+    }
+
+    private static Hierarchy hierarchy(Path jar) throws IOException {
+        try {
+            return HIERARCHIES.computeIfAbsent(jar.toAbsolutePath().normalize(), j -> {
+                try {
+                    return new Hierarchy(j);
+                } catch (IOException ex) {
+                    throw new java.io.UncheckedIOException(ex);
+                }
+            });
+        } catch (java.io.UncheckedIOException ex) {
+            throw ex.getCause();
+        }
     }
 
     private static void open(byte[] d, int at) {

@@ -3,6 +3,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.*;
 
 /**
@@ -16,6 +17,10 @@ import java.util.zip.*;
 public final class HelperBytecodeRemapper {
     private record Member(String owner,String name,String descriptor) {}
     private record Key(String owner,String name,String descriptor) {}
+    /** Map files read so far, by path. The preparer runs this tool once per mod in one JVM and the
+     *  mods made for one Bitwig build share a map of several hundred thousand rows, so it is read
+     *  once; each run works on its own copy, since a run adds the mod's own rows to it. */
+    private static final Map<Path,Mapping> LOADED=new ConcurrentHashMap<>();
     private static final class Mapping {
         final Map<String,String> classes = new HashMap<>();
         final Map<String,List<String>> sourceParents=new HashMap<>();
@@ -51,6 +56,21 @@ public final class HelperBytecodeRemapper {
             }
             if(!name.equals(member.name))remappedFields++;
             return member.name;
+        }
+        Mapping copy() {
+            Mapping c=new Mapping();
+            c.classes.putAll(classes);c.methods.putAll(methods);c.fields.putAll(fields);
+            sourceParents.forEach((k,v)->c.sourceParents.put(k,new ArrayList<>(v)));
+            return c;
+        }
+        static Mapping shared(Path file) throws IOException {
+            try {
+                return LOADED.computeIfAbsent(file.toAbsolutePath().normalize(),f->{
+                    Mapping m=new Mapping();
+                    try {m.load(f);} catch(IOException ex) {throw new UncheckedIOException(ex);}
+                    return m;
+                });
+            } catch(UncheckedIOException ex) {throw ex.getCause();}
         }
         void load(Path file) throws IOException {
             InputStream input=Files.newInputStream(file);
@@ -970,8 +990,7 @@ public final class HelperBytecodeRemapper {
     }
 
     private static void run(Path original,Path output,Path primary,Path overrides,Path report,String modId) throws Exception {
-        Mapping mapping = new Mapping();
-        mapping.load(primary);
+        Mapping mapping = Mapping.shared(primary).copy();
         if(Files.isRegularFile(overrides))mapping.load(overrides);
         int total=0;int changed=0;
         Files.createDirectories(output.toAbsolutePath().getParent());
