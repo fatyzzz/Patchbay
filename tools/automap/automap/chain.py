@@ -16,6 +16,7 @@ import time
 from collections import Counter
 
 from .evaluate import _CMap, compose, read_remap, score_rows, translate_desc
+from .jarid import identify
 from .match import Matcher
 from .model import Model, real_member_name
 from .modres import Decision, ModResolver
@@ -273,6 +274,19 @@ def step(m, x_key, x_pack, y_key, y_jar, out_dir, builds, truth=None, min_conf=0
     return pack, mods, score
 
 
+def build_entry(key, jar):
+    """The builds.json entry for a jar. bitwig_revision (the revision the jar names) lets the loader find
+    the map for a re-packed jar of the same build, whose hash differs."""
+    plat = key.split("-")[0]
+    # BML matches a mod's built_against architecture too: macOS builds are universal, the others x64
+    entry = {"build_key": key, "bitwig_version": key.split("-", 1)[1], "platform": plat,
+             "architecture": "universal" if plat == "macos" else "x64", "bitwig_jar_sha256": sha256(jar)}
+    ident = identify(jar)
+    if ident:
+        entry["bitwig_revision"] = ident["revision"]
+    return entry
+
+
 def run(builds, start_pack, out_dir, official=None, branches=(), log=print):
     """builds: [(key, jar)] in order; start_pack: official pack of builds[0].
     official: {key: official pack dir} for scoring.
@@ -283,10 +297,7 @@ def run(builds, start_pack, out_dir, official=None, branches=(), log=print):
     chains = [("chain", start_pack, [k for k, _ in builds])] + list(branches)
     known = {}
     for k, j in builds:
-        plat = k.split("-")[0]
-        # BML matches a mod's built_against architecture too: macOS builds are universal, the others x64
-        known[k] = {"build_key": k, "bitwig_version": k.split("-", 1)[1], "platform": plat,
-                    "architecture": "universal" if plat == "macos" else "x64", "bitwig_jar_sha256": sha256(j)}
+        known[k] = build_entry(k, j)
     packs, pairs = {}, []
     for label, sp, keys in chains:
         packs[(label, keys[0])] = Pack(sp)

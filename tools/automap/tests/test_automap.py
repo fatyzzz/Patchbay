@@ -44,6 +44,36 @@ def write_gz(path, text):
         f.write(text)
 
 
+class JarIdTest(unittest.TestCase):
+    def jar(self, d, text, platform_pkg):
+        path = os.path.join(d, "bitwig.jar")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("com/bitwig/flt/app/BitwigStudioMain.class", b"\xca\xfe\x01\x00\x3a" + text.encode())
+            z.writestr(platform_pkg + "A.class", b"")
+        return path
+
+    def test_identify(self):
+        from automap.jarid import identify
+        with tempfile.TemporaryDirectory() as d:
+            rev = "cbeae014e98837276fda94e175f5c63e66770d79"
+            i = identify(self.jar(d, "Starting application version 6.1.10 revision " + rev, "com/bitwig/mac_windowing_system/"))
+            self.assertEqual(i, {"version": "6.1.10", "revision": rev, "platform": "macos"})
+            b = identify(self.jar(d, "Starting application version 5.2 Beta 1 revision " + rev, "com/bitwig/x11_windowing_system/"))
+            self.assertEqual((b["version"], b["platform"]), ("5.2 Beta 1", "linux"))
+            self.assertIsNone(identify(self.jar(d, "nothing here", "com/bitwig/x/")))
+
+    def test_build_entry_has_revision(self):
+        from automap.chain import build_entry, sha256
+        with tempfile.TemporaryDirectory() as d:
+            rev = "f60090b56c1383e412bafe47e51a6fd83e2a7911"
+            j = self.jar(d, "Starting application version 6.1.7 revision " + rev, "com/bitwig/mac_windowing_system/")
+            self.assertEqual(build_entry("macos-6.1.7", j), {
+                "build_key": "macos-6.1.7", "bitwig_version": "6.1.7", "platform": "macos", "architecture": "universal",
+                "bitwig_jar_sha256": sha256(j), "bitwig_revision": rev})
+            j = self.jar(d, "nothing here", "com/bitwig/x11_windowing_system/")
+            self.assertNotIn("bitwig_revision", build_entry("linux-6.1.7", j))
+
+
 class SyntheticTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
