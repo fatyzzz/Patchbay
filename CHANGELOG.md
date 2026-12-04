@@ -2,6 +2,12 @@
 
 Changes to Patchbay Mod Loader, newest first. Mods have their own notes on the [Mods releases page](https://github.com/shaboogen-dev/Mods/releases). Versions before 0.36.0-dev.13 were test builds; their notes are on the [releases page](https://github.com/shaboogen-dev/Patchbay/releases).
 
+## 0.36.0-dev.17-fz.2 (5 Dec 2026, fork fatyzzz/Patchbay)
+
+### Changed
+
+- **Map by jar identity:** when no installed map has the SHA-256 of bitwig.jar (a re-packed or patched jar of a supported build), the loader reads the version and revision the jar logs at start-up and its platform, and uses the map whose target build in `builds.json` has that `bitwig_revision`. Without a revision in the map it uses the map for the same version, only for a version with a patch number (6.1.7, not 6.1: an early-access 6.1 and the released 6.1 both say 6.1) and only when exactly one map has it. Otherwise preparation stops as before, naming the version and revision. The prepared runtime is still keyed by the jar's real SHA-256. A jar whose hash a map has is handled exactly as in fz.1.
+
 ## 0.36.0-dev.17-fz.1 (4 Dec 2026, fork fatyzzz/Patchbay)
 
 ### Changed
