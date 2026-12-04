@@ -24,6 +24,15 @@ javac -cp bml-control.jar -d tests-classes loader/tests/PatchbayDisabledSmoke.ja
 java -cp "bml-control.jar;tests-classes" dev.bitwigre.bml.PatchbayDisabledSmoke <test install> [png folder]
 ```
 
+`MapPackIdentitySmoke.java` checks how a map is chosen for a bitwig.jar: by its SHA-256, else by the
+`bitwig_revision` of a map's target build, else by an exact version with a patch number when only one map
+has it; an unknown "6.1" jar stays fail-closed. Synthetic jars and packs; prints `MAP_IDENTITY_SMOKE_OK`:
+
+```
+javac -cp bml-control.jar -d tests-classes loader/tests/MapPackIdentitySmoke.java
+java -cp "bml-control.jar;tests-classes" dev.bitwigre.bml.MapPackIdentitySmoke
+```
+
 ---
 
 # Java Preparer synthetic smoke tests
