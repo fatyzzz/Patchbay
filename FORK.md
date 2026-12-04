@@ -18,7 +18,12 @@ Branch `fast-prepare` (on top of `main`, which tracks upstream `main`):
    the original order. `BML_TOOLS_IN_PROCESS=0` restores one `java -jar` process per tool, one at a time.
 3. `tools/fork_release.py` and this file: build the release on a Mac (upstream's `loader/build.py` needs
    MSVC and WSL).
-4. The version commit: `LOADER_VERSION` in `JavaPreparer.java` is `<upstream>-fz.<n>`, and a
+4. `Choose the map by the jar's revision or version when its hash is unknown` (branch `jar-identity`, on top of
+   `fast-prepare`, from `0.36.0-dev.17-fz.2`): `MapPackCatalog.java` reads the version, revision and platform a
+   bitwig.jar names and, when no map has the jar's SHA-256, picks the map whose target build in `builds.json`
+   has that `bitwig_revision`, else the one map for the same patch version; `JavaPreparer.java` uses its
+   target build. Test: `loader/src/loader/tests/MapPackIdentitySmoke.java`.
+5. The version commit: `LOADER_VERSION` in `JavaPreparer.java` is `<upstream>-fz.<n>`, and a
    `CHANGELOG.md` entry.
 
 Result (64 mods, Bitwig 6.1.7, macOS, Apple silicon): cold preparation about 37 s -> 7 s. The prepared
