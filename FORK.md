@@ -23,7 +23,11 @@ Branch `fast-prepare` (on top of `main`, which tracks upstream `main`):
    bitwig.jar names and, when no map has the jar's SHA-256, picks the map whose target build in `builds.json`
    has that `bitwig_revision`, else the one map for the same patch version; `JavaPreparer.java` uses its
    target build. Test: `loader/src/loader/tests/MapPackIdentitySmoke.java`.
-5. The version commit: `LOADER_VERSION` in `JavaPreparer.java` is `<upstream>-fz.<n>`, and a
+5. `Prepare a mod's variant when its root build isn't available`: a mod folder may hold other builds in
+   `variants/<build-key>/`; `RemapCheck.variant` picks the first available one (newest Bitwig first) for
+   `JavaPreparer.discover` and the window's `PackageInventory.markUnavailable`. Docs: `docs/sdk/mods.md`
+   (Running on several Bitwig versions). Test: `loader/src/loader/tests/ModVariantsSmoke.java`.
+6. The version commit: `LOADER_VERSION` in `JavaPreparer.java` is `<upstream>-fz.<n>`, and a
    `CHANGELOG.md` entry.
 
 Result (64 mods, Bitwig 6.1.7, macOS, Apple silicon): cold preparation about 37 s -> 7 s. The prepared

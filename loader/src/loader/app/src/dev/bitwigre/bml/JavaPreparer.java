@@ -682,6 +682,14 @@ public final class JavaPreparer {
             if(selectionActive && (entry.id==null||!selected.contains(entry.id)))continue;
             if(!entry.loadable())throw new IOException("Selected mod '"+entry.key()+"' cannot prepare: "+entry.issueSummary()+" ["+entry.directory+"]");
             Map<String,Object> manifest=json(manifestPath);
+            // Root build not available here: prepare the first available variants/<build-key>/ build instead.
+            // (Only a folder with variants/ pays for the root's own remap scan; the others are checked together below.)
+            Path variant=entry.id==null||!Files.isDirectory(dir.resolve("variants"))||gap(dir,manifest,entry.id)==null?null
+                :RemapCheck.variant(dir,entry.id,(d,m)->gap(d,m,entry.id));
+            if(variant!=null){
+                debug("Using "+dir.relativize(variant)+" for "+entry.id);
+                manifestPath=variant.resolve("mod.json");manifest=json(manifestPath);
+            }
             if(!(manifest.get("manifest_version") instanceof Number n)|| (n.doubleValue()!=2.0&&n.doubleValue()!=3.0))
                 throw new IllegalArgumentException("Unsupported manifest in "+manifestPath+"; expected version 2 or 3");
             if(n.intValue()==3 && !"mod".equals(manifest.get("package_type")))
@@ -709,7 +717,7 @@ public final class JavaPreparer {
                 continue;
             }
             mod.sourceKey=matching.get(0).key;
-            mod.dir=dir.toAbsolutePath().normalize();mod.manifestPath=manifestPath;mod.manifest=manifest;
+            mod.dir=manifestPath.getParent().toAbsolutePath().normalize();mod.manifestPath=manifestPath;mod.manifest=manifest;
             if(n.intValue()==3){
                 mod.diagnosticOutputs=DiagnosticOutputs.parse(manifest);
                 mod.componentGroups.putAll(ComponentCatalog.parseGroups(manifest));
@@ -858,6 +866,18 @@ public final class JavaPreparer {
         if(!errors.isEmpty())throw new IOException("Selected mods can't load:\n  "+String.join("\n  ",errors));
         mods.sort(Comparator.comparing(m->m.id));
         debug("Active mods: "+mods.stream().map(m->m.id).toList());
+    }
+    /** Why the build in {@code dir} (manifest parsed) isn't available here, as the checks in discover say; null when it is. */
+    private String gap(Path dir,Map<String,Object> manifest,String id) throws IOException {
+        Map<String,Object> built=map(manifest.get("built_against"));
+        String version=required(built,"bitwig_version",id+" built_against"),platform=required(built,"platform",id+" built_against"),
+            arch=required(built,"architecture",id+" built_against");
+        Build b=builds.stream().filter(x->x.version.equals(version)&&x.platform.equalsIgnoreCase(platform)&&x.arch.equalsIgnoreCase(arch)).findFirst().orElse(null);
+        if(b==null)return "made for Bitwig "+version+" "+platform+" "+arch+", which the map doesn't list";
+        String reason=unavailableReason(b);
+        if(reason!=null||!selectiveCompatibility||b.key.equals(runtimeBuild.key))return reason;
+        return RemapCheck.gaps(mapRoot.resolve("remap/"+b.key+"__"+runtimeBuild.key+".tsv.gz"),Map.of(id,RemapCheck.needs(dir,manifest)),
+            "Bitwig "+runtimeBuild.version+" for "+RemapCheck.platformName(runtimeBuild.platform)).get(id);
     }
     /** Why a mod made for {@code source} can't be prepared on the installed Bitwig, or null when it can:
      *  a v2 map translates only from the builds it holds a remap for. */

@@ -113,6 +113,41 @@ final class RemapCheck {
         CACHE.put(cacheKey,out);
         return out;
     }
+    /** Why a mod folder's build (its parsed mod.json) isn't available on the installed Bitwig; null when it is. */
+    interface Gap { String of(Path dir,Map<String,Object> manifest) throws IOException; }
+
+    /** A mod whose root build isn't available may ship other builds in {@code variants/<build-key>/}, each a
+     *  complete mod.json (same mod.id) with its helper.jar and resources: the first available one, newest
+     *  Bitwig version first, or null (the mod stays not available, for the root's reason). */
+    static Path variant(Path modDir,String id,Gap gap) throws IOException {
+        Path root=modDir.resolve("variants");
+        if(!Files.isDirectory(root,LinkOption.NOFOLLOW_LINKS))return null;
+        List<Path> dirs;
+        try(var s=Files.list(root)){
+            dirs=s.filter(p->Files.isDirectory(p,LinkOption.NOFOLLOW_LINKS)&&Files.isRegularFile(p.resolve("mod.json"),LinkOption.NOFOLLOW_LINKS))
+                .sorted((a,b)->newerFirst(a.getFileName().toString(),b.getFileName().toString())).toList();
+        }
+        for(Path dir:dirs){
+            Map<String,Object> manifest=SimpleJson.object(SimpleJson.parse(Files.readString(dir.resolve("mod.json"),StandardCharsets.UTF_8)));
+            Object vid=manifest.get("mod") instanceof Map<?,?> m?m.get("id"):null;
+            if(!id.equals(vid))throw new IOException("Variant "+dir+" has mod.id "+vid+", not "+id);
+            if(gap.of(dir,manifest)==null)return dir;
+        }
+        return null;
+    }
+    /** Build keys ("macos-6.2-Beta-1", "macos-6.1.10") by their version, newest first: numbers compare as
+     *  numbers, a release is newer than its pre-releases ("6.2" > "6.2-Beta-1"). */
+    static int newerFirst(String a,String b) {
+        String[] x=a.substring(a.indexOf('-')+1).split("[.-]"),y=b.substring(b.indexOf('-')+1).split("[.-]");
+        for(int i=0;i<Math.max(x.length,y.length);i++){
+            if(i>=x.length)return y[i].matches("\\d+")?1:-1;
+            if(i>=y.length)return x[i].matches("\\d+")?-1:1;
+            boolean nx=x[i].matches("\\d+"),ny=y[i].matches("\\d+");
+            int c=nx&&ny?Long.compare(Long.parseLong(y[i]),Long.parseLong(x[i])):nx!=ny?(nx?-1:1):y[i].compareToIgnoreCase(x[i]);
+            if(c!=0)return c;
+        }
+        return a.compareTo(b);
+    }
     private static String pkg(String internal){int i=internal.lastIndexOf('/');return i<0?"":internal.substring(0,i);}
     private static String simple(String internal){return internal.substring(internal.lastIndexOf('/')+1);}
     private static String dot(String s){return s.replace('/','.');}

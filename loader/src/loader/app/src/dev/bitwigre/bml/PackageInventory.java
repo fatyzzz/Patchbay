@@ -146,6 +146,22 @@ final class PackageInventory {
                 // An unreadable remap: preparation reads it too and reports the problem.
             }
         }
+        // One with an available variants/<build-key>/ build is available: the preparer prepares that build.
+        for(Entry e:snapshot.entries())if(e.id!=null&&e.unavailable!=null){
+            try{
+                if(RemapCheck.variant(e.directory,e.id,(d,m)->{
+                    Map<String,Object> b=SimpleJson.object(m.get("built_against"));
+                    String source=map.sources().get(MapPacks.buildId(String.valueOf(b.get("bitwig_version")),String.valueOf(b.get("platform")),String.valueOf(b.get("architecture"))));
+                    if(source==null)return "no remap";
+                    if(source.equals(map.targetKey()))return null;
+                    Path remap=map.directory().resolve("remap/"+source+"__"+map.targetKey()+".tsv.gz");
+                    if(!Files.isRegularFile(remap))return "no remap";
+                    return RemapCheck.gaps(remap,Map.of(e.id,RemapCheck.needs(d,m)),runtime).get(e.id);
+                })!=null)e.unavailable=null;
+            }catch(IOException|RuntimeException ex){
+                // A broken variant: the mod stays not available, and preparation reports the problem.
+            }
+        }
         // A mod that needs one of them isn't available either.
         Map<String,Entry> byId=installed(snapshot.entries());
         for(boolean changed=true;changed;){

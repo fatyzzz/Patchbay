@@ -8,7 +8,8 @@ UPSTREAM holds upstream's BML-<v>-windows.zip, -linux.zip, -macos.zip and -works
 loader/build.py needs MSVC and WSL for the agents, and its release builder a workspace with the framework
 zips and map packs, none of which are in git. This script takes those from the upstream zips: the three
 agents (checked against upstream's RELEASE-MANIFEST.json and the dylib record), the bundled fonts, the
-framework folders (zipped again into frameworks/<id>/releases/, ignored by git) and the map packs. Everything
+framework folders (zipped again into frameworks/<id>/releases/, ignored by git; a framework with src-6.2/ gets its
+6.2 variant added by tools/build_variant.py, whose default inputs can be overridden there) and the map packs. Everything
 else of the core is built from loader/src as loader/build.py builds it. A jar whose classes come out the
 same as upstream's keeps upstream's bytes (only the JDK named in the manifest would differ), so only jars
 built from changed source differ. Then it runs bml_build.py release --loader <our core> in that workspace
@@ -166,6 +167,9 @@ def main() -> int:
                     entry.compress_type, entry.external_attr = zipfile.ZIP_DEFLATED, i.external_attr
                     z.writestr(entry, b"" if i.is_dir() else zips["macos"].read(i))
         rows.append(f"| {m['id']} | `{m['id']}` | {m['version']} |")
+    for m in info["mods"]:  # a framework with src-6.2/ also ships its Bitwig 6.2 build in variants/<build-key>/
+        if (ROOT / "frameworks" / m["id"] / "src-6.2").is_dir():
+            subprocess.run([sys.executable, str(ROOT / "tools/build_variant.py"), m["id"], "--jdk", str(a.jdk)], check=True)
     (wsdir / "Mods").mkdir()
     (wsdir / "Mods/README.md").write_text("| Mod | ID | Accepted |\n|---|---|---|\n" + "\n".join(rows) + "\n", "utf8")
     (wsdir / "workspace.json").write_text(json.dumps({"bml": str(ROOT), "maps": "maps"}) + "\n", "utf8")
