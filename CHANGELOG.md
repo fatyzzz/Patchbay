@@ -2,6 +2,13 @@
 
 Changes to Patchbay Mod Loader, newest first. Mods have their own notes on the [Mods releases page](https://github.com/shaboogen-dev/Mods/releases). Versions before 0.36.0-dev.13 were test builds; their notes are on the [releases page](https://github.com/shaboogen-dev/Patchbay/releases).
 
+## 0.36.0-dev.17-fz.3 (8 Dec 2026, fork fatyzzz/Patchbay)
+
+### Added
+
+- **Mod variants for other Bitwig builds:** a mod may ship more builds of itself in `variants/<build-key>/` (for example `variants/macos-6.2-Beta-1/`), each a complete `mod.json` with its `helper.jar`. The loader uses the root build when it is available on the installed Bitwig, else the first available variant, newest Bitwig first. A mod without `variants/` loads exactly as in fz.2. See `docs/sdk/mods.md` (Running on several Bitwig versions).
+- **Framework: Preferences** and **Framework: Panels** ship a Bitwig 6.2 Beta 1 variant: 6.2 removed members they call (a two-argument sidebar call; the per-type meta classes of floating and single panel layouts). Their 6.1 builds are unchanged.
+
 ## 0.36.0-dev.17-fz.2 (5 Dec 2026, fork fatyzzz/Patchbay)
 
 ### Changed
