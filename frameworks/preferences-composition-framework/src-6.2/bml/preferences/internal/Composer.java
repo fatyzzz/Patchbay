@@ -1,9 +1,12 @@
 package bml.preferences.internal;
 
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import bitwig.obf.aiS; // Bitwig's Settings styles, with the divider between sections
 import bitwig.obf.cej; // the Settings window's sidebar
+import bitwig.obf.cek; // the enum of Bitwig's own Settings pages
 import bitwig.obf.ceJ; // the Settings page base
 import bitwig.obf.dnJ; // a row or column of widgets
 import bitwig.obf.cOY; // a widget
@@ -60,8 +63,15 @@ final class Composer {
         return addingPage;
     }
 
+    /** Bitwig pages added so far, per sidebar being built. */
+    private static final Map<cej, Integer> bitwigPages = new WeakHashMap<>();
+
     /** Adds the mods' pages to the Settings sidebar, below Bitwig's. */
     static void appendPages(cej sidebar) {
+        // 6.2 adds its pages in a loop over cek.values() through one call, so the hook runs once per page: add ours after the last
+        int n = bitwigPages.merge(sidebar, 1, Integer::sum);
+        if (n < cek.values().length) return;
+        bitwigPages.remove(sidebar);
         try {
             Registry.load();
             for (Registry.Declared p : Registry.pages()) {

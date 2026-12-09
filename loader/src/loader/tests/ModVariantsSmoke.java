@@ -6,9 +6,9 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.zip.*;
 
-/** Offline check of mod variants: a mod whose root build isn't available on the installed Bitwig uses the
- *  first available variants/<build-key>/ build, newest Bitwig version first; with none it stays not
- *  available for the root's reason. Synthetic mods and remap; never loads Bitwig. */
+/** Offline check of mod variants: a mod uses the first variants/<build-key>/ build available on the installed
+ *  Bitwig, newest Bitwig version first, even when its root build is available too; with none it uses the root,
+ *  or stays not available for the root's reason. Synthetic mods and remap; never loads Bitwig. */
 public final class ModVariantsSmoke {
     static void check(boolean ok,String reason){if(!ok)throw new AssertionError(reason);}
     /** A minimal v2 mod built against macOS {@code version}, hooking class {@code cls}. */
@@ -57,6 +57,13 @@ public final class ModVariantsSmoke {
             check(RemapCheck.variant(moved,"moved",(d,m)->d.endsWith("macos-6.2-Beta-1")?"no":null).endsWith("variants/macos-6.1.10"),"next one");
             check(RemapCheck.variant(moved,"moved",(d,m)->"no")==null,"none fits");
             check(RemapCheck.variant(mods.resolve("plain"),"plain",(d,m)->null)==null,"no variants folder");
+            // The preparer: an available variant wins even over an available root; the root only without one.
+            Path both=mods.resolve("both");
+            mod(both,"both","6.1.7","a/Kept");
+            mod(both.resolve("variants/macos-6.2-Beta-1"),"both","6.2-Beta-1","b/Kept");
+            check(RemapCheck.build(both,"both",(d,m)->null).endsWith("variants/macos-6.2-Beta-1"),"variant over available root");
+            check(RemapCheck.build(both,"both",(d,m)->d.equals(both)?null:"no").equals(both),"root when no variant fits");
+            check(RemapCheck.build(mods.resolve("plain"),"plain",(d,m)->null).equals(mods.resolve("plain")),"root without variants");
             try{RemapCheck.variant(moved,"other",(d,m)->null);throw new AssertionError("mod.id mismatch accepted");}
             catch(IOException expected){check(expected.getMessage().contains("has mod.id moved"),expected.getMessage());}
         }finally{

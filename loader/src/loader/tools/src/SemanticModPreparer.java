@@ -174,62 +174,76 @@ public final class SemanticModPreparer {
     private static void writeFullFrame(ByteArrayOutputStream out,int delta,List<VType> locals,List<VType> stack,ClassRefs refs)throws IOException{
         out.write(255);out.write(p2(delta));out.write(p2(locals.size()));for(VType t:locals)writeVType(out,t,refs);out.write(p2(stack.size()));for(VType t:stack)writeVType(out,t,refs);
     }
-    private static boolean lacksThis(Frame f){return f.locals().isEmpty()||f.locals().get(0).isTop();}
-    /** If the frame at bytecode offset pc has local 0 TOP or absent (an obfuscator may drop the dead "this" from frames),
-     * make it the class itself again, so a bridge call that loads "this" before the final RETURN verifies. Any frame type
-     * works: frames are decoded with their implicit locals (tracked from the method's initial frame) and a revived frame
-     * is written as a full_frame. Since the paths into the RETURN must carry "this" too, every frame of the method that
-     * dropped it is revived as well; that is sound because local 0 is never reassigned, which is checked first (a frame
-     * before a constructor's super() call would not verify, so deep verification catches that case). A delta frame after
-     * a rewritten one is written in full, since it would otherwise be relative to the revived locals. */
-    private static byte[] reviveThisAtFrame(byte[] smt,int pc,int thisClass,List<VType> initial,boolean isStatic,boolean slot0Stored,ClassRefs refs)throws IOException{
+    private static final VType TOP=new VType(new byte[]{0},null);
+    private static boolean wide(VType t){return t.raw()!=null&&(t.raw()[0]==3||t.raw()[0]==4);}
+    /** Frame locals by JVM slot: a long or double is followed by the TOP of its second slot. */
+    private static List<VType> toSlots(List<VType> l){List<VType> s=new ArrayList<>();for(VType t:l){s.add(t);if(wide(t))s.add(TOP);}return s;}
+    private static List<VType> fromSlots(List<VType> s){List<VType> l=new ArrayList<>();for(int i=0;i<s.size();i++){l.add(s.get(i));if(wide(s.get(i)))i++;}return l;}
+    private static boolean lacks(Frame f,int slot){List<VType> s=toSlots(f.locals());return slot>=s.size()||s.get(slot).isTop();}
+    /** If the frame at bytecode offset pc has a local the bridge loads (this, or an object parameter) TOP or absent (a
+     * compiler or obfuscator may drop a dead local from frames, e.g. at a RETURN that a branch jumps to), give it its
+     * declared type again, so a bridge call that loads it before the final RETURN verifies. Any frame type works: frames
+     * are decoded with their implicit locals (tracked from the method's initial frame) and a revived frame is written as
+     * a full_frame. Since the paths into the RETURN must carry the local too, every frame of the method that dropped it is
+     * revived as well; that is sound because the local is never reassigned, which is checked first (a frame before a
+     * constructor's super() call would not verify, so deep verification catches that case). A delta frame after a
+     * rewritten one is written in full, since it would otherwise be relative to the revived locals. When the frame at pc
+     * already has every loaded local, the table is returned untouched. */
+    private static byte[] reviveLocalsAtFrame(byte[] smt,int pc,Map<Integer,VType> loaded,List<VType> initial,boolean isStatic,byte[] c,int cs,int ce,ClassRefs refs)throws IOException{
         List<Frame> frames=decodeFrames(smt,initial);int target=-1;
         for(int i=0;i<frames.size();i++)if(frames.get(i).pc()==pc)target=i;
-        if(target<0||!lacksThis(frames.get(target)))return smt;
-        if(isStatic)throw new IOException("INSERT_BEFORE_FINAL_RETURN loads this, but the target method is static");
-        if(slot0Stored)throw new IOException("INSERT_BEFORE_FINAL_RETURN loads this, but the target method reassigns local 0, so this is not available at its final RETURN");
-        VType thisType=new VType(new byte[]{7,(byte)(thisClass>>>8),(byte)thisClass},null);
+        if(target<0)return smt;
+        Map<Integer,VType> revive=new TreeMap<>();for(var e:loaded.entrySet())if(lacks(frames.get(target),e.getKey()))revive.put(e.getKey(),e.getValue());
+        if(revive.isEmpty())return smt;
+        for(int slot:revive.keySet()){
+            String what=slot==0&&!isStatic?"this":"local "+slot;
+            if(revive.get(slot)==null)throw new IOException("INSERT_BEFORE_FINAL_RETURN loads this, but the target method is static");
+            if(storesLocal(c,cs,ce,slot))throw new IOException("INSERT_BEFORE_FINAL_RETURN loads "+what+", but the target method reassigns local "+slot+", so "+what+" is not available at its final RETURN");
+        }
         ByteArrayOutputStream out=new ByteArrayOutputStream();out.write(smt,0,2);boolean prevChanged=false;
         for(int i=0;i<frames.size();i++){
-            Frame f=frames.get(i);boolean changed=lacksThis(f);
-            if(changed){List<VType> locals=new ArrayList<>(f.locals());if(locals.isEmpty())locals.add(thisType);else locals.set(0,thisType);writeFullFrame(out,f.delta(),locals,f.stack(),refs);}
+            Frame f=frames.get(i);boolean changed=revive.keySet().stream().anyMatch(k->lacks(f,k));
+            if(changed){List<VType> s=toSlots(f.locals());for(var e:revive.entrySet()){while(s.size()<=e.getKey())s.add(TOP);s.set(e.getKey(),e.getValue());}writeFullFrame(out,f.delta(),fromSlots(s),f.stack(),refs);}
             else if(prevChanged&&f.ft()!=255)writeFullFrame(out,f.delta(),f.locals(),f.stack(),refs);
             else out.write(smt,f.start(),f.end()-f.start());
             prevChanged=changed;
         }
         return out.toByteArray();
     }
-    /** Whether the bytecode stores to local 0 (xSTORE, xSTORE_0, IINC or their WIDE forms). */
-    private static boolean storesLocal0(byte[] c,int s,int e)throws IOException{
-        int pc=s;
-        while(pc<e){
-            int op=u1(c,pc),len;
-            if(op==0x3b||op==0x3f||op==0x43||op==0x47||op==0x4b)return true;
-            if((op>=0x36&&op<=0x3a)||op==0x84){if(pc+1>=e)throw new EOFException("truncated bytecode");if(u1(c,pc+1)==0)return true;}
-            if(op==0xc4){if(pc+3>=e)throw new EOFException("truncated bytecode");int w=u1(c,pc+1);if(((w>=0x36&&w<=0x3a)||w==0x84)&&u2(c,pc+2)==0)return true;len=w==0x84?6:4;}
-            else if(op==0xaa){int p=pc+1+((4-((pc-s+1)&3))&3);if(p+12>e)throw new EOFException("truncated tableswitch");long lo=(int)u4(c,p+4),hi=(int)u4(c,p+8);len=(int)(p-pc+12+4*(hi-lo+1));}
-            else if(op==0xab){int p=pc+1+((4-((pc-s+1)&3))&3);if(p+8>e)throw new EOFException("truncated lookupswitch");len=p-pc+8+8*(int)u4(c,p+4);}
-            else if(op==0x10||op==0x12||(op>=0x15&&op<=0x19)||(op>=0x36&&op<=0x3a)||op==0xa9||op==0xbc)len=2;
-            else if(op==0x11||op==0x13||op==0x14||op==0x84||(op>=0x99&&op<=0xa8)||(op>=0xb2&&op<=0xb8)||op==0xbb||op==0xbd||op==0xc0||op==0xc1||op==0xc6||op==0xc7)len=3;
-            else if(op==0xc5)len=4;
-            else if(op==0xb9||op==0xba||op==0xc8||op==0xc9)len=5;
-            else len=1;
-            if(len<=0)throw new IOException("invalid instruction length at "+(pc-s));pc+=len;
+    /** Whether the bytecode writes local slot (xSTORE, xSTORE_n, IINC or their WIDE forms; an LSTORE/DSTORE to slot-1 overwrites it too). */
+    private static boolean storesLocal(byte[] c,int s,int e,int slot)throws IOException{
+        for(int pc=s;pc<e;pc+=insnLen(c,s,pc,e)){
+            int op=u1(c,pc),k=-1;boolean two=false;
+            if(op>=0x3b&&op<=0x4e){k=(op-0x3b)%4;int kind=(op-0x3b)/4;two=kind==1||kind==3;}
+            else if((op>=0x36&&op<=0x3a)||op==0x84){k=u1(c,pc+1);two=op==0x37||op==0x39;}
+            else if(op==0xc4){int w=u1(c,pc+1);if((w>=0x36&&w<=0x3a)||w==0x84){k=u2(c,pc+2);two=w==0x37||w==0x39;}}
+            if(k==slot||(two&&k+1==slot))return true;
         }
         return false;
     }
-    /** The Code attribute after the bytecode: exception table copied, nested attributes copied, "this" revived in the frame at the old RETURN if the bridge loads it. */
-    private static byte[] rewriteFinalReturnCodeTail(byte[] data,int start,int end,Cp cp,int returnPc,int thisClass,boolean loadsThis,List<VType> initial,boolean isStatic,boolean slot0Stored,ClassRefs refs)throws IOException{
+    /** The Code attribute after the bytecode: exception table copied, nested attributes copied, the bridge's loaded locals revived in the frame at the old RETURN. */
+    private static byte[] rewriteFinalReturnCodeTail(byte[] data,int start,int end,Cp cp,int returnPc,Map<Integer,VType> loaded,List<VType> initial,boolean isStatic,int cs,int ce,ClassRefs refs)throws IOException{
         int o=start;if(o+2>end)throw new EOFException();int exCount=u2(data,o),exLen=2+8*exCount;if(o+exLen>end)throw new EOFException();
         ByteArrayOutputStream out=new ByteArrayOutputStream();out.write(data,o,exLen);o+=exLen;
         if(o+2>end)throw new EOFException();int nac=u2(data,o);out.write(p2(nac));o+=2;
         for(int i=0;i<nac;i++){
             if(o+6>end)throw new EOFException();int nidx=u2(data,o),len=(int)u4(data,o+2),is=o+6,ie=is+len;if(ie>end)throw new EOFException();
-            byte[] payload=Arrays.copyOfRange(data,is,ie);if(loadsThis&&"StackMapTable".equals(cp.utf8()[nidx]))payload=reviveThisAtFrame(payload,returnPc,thisClass,initial,isStatic,slot0Stored,refs);
+            byte[] payload=Arrays.copyOfRange(data,is,ie);if(!loaded.isEmpty()&&"StackMapTable".equals(cp.utf8()[nidx]))payload=reviveLocalsAtFrame(payload,returnPc,loaded,initial,isStatic,data,cs,ce,refs);
             out.write(p2(nidx));out.write(p4(payload.length));out.write(payload);o=ie;
         }
         if(o!=end)throw new IOException("Code attribute parse did not end cleanly while rewriting final return");
         return out.toByteArray();
+    }
+    /** The locals the bridge loads that a frame may be revived with: this (as the class itself) and object parameters (their
+     * declared type). Other argN (a primitive parameter or a body local) are left alone; deep verification reports them. */
+    private static Map<Integer,VType> loadedLocals(String argsCsv,String desc,boolean isStatic,int thisClass,List<VType> initial)throws IOException{
+        Map<Integer,VType> m=new TreeMap<>();if(argsCsv==null||argsCsv.isBlank())return m;List<VType> slots=toSlots(initial);List<Param> ps=params(desc,isStatic);
+        for(String raw:argsCsv.split(",")){
+            String t=raw.trim();
+            if(t.equals("this"))m.put(0,isStatic?null:new VType(new byte[]{7,(byte)(thisClass>>>8),(byte)thisClass},null));
+            else if(t.startsWith("arg")){int slot=Integer.parseInt(t.substring(3));if(ps.stream().anyMatch(p->p.slot()==slot&&p.kind()=='L'))m.put(slot,slots.get(slot));}
+        }
+        return m;
     }
 
     private record Patched(byte[] bytes,int oldCodeLen,int newCodeLen,int oldMaxStack,int newMaxStack){}
@@ -244,9 +258,8 @@ public final class SemanticModPreparer {
                     matches++;int maxStack=u2(data,info),maxLocals=u2(data,info+2),codeLen=(int)u4(data,info+4),cs=info+8,ce=cs+codeLen;
                     if(codeLen<=0||u1(data,ce-1)!=0xb1)throw new IOException("target "+method+desc+" does not end in RETURN (0xb1)");
                     byte[]newCode=concat(Arrays.copyOfRange(data,cs,ce-1),call,new byte[]{(byte)0xb1});int ms=Math.max(maxStack,argc);
-                    boolean loadsThis=argsCsv!=null&&Arrays.stream(argsCsv.split(",")).map(String::trim).anyMatch("this"::equals);int thisClass=u2(data,cp.end()+2);
-                    boolean isStatic=(u2(data,methodStart)&0x0008)!=0;
-                    byte[]tail=rewriteFinalReturnCodeTail(data,ce,end,cp,codeLen-1,thisClass,loadsThis,initialLocals(mn,md,isStatic,thisClass),isStatic,loadsThis&&storesLocal0(data,cs,ce),refs);
+                    int thisClass=u2(data,cp.end()+2);boolean isStatic=(u2(data,methodStart)&0x0008)!=0;List<VType> initial=initialLocals(mn,md,isStatic,thisClass);
+                    byte[]tail=rewriteFinalReturnCodeTail(data,ce,end,cp,codeLen-1,loadedLocals(argsCsv,md,isStatic,thisClass,initial),initial,isStatic,cs,ce,refs);
                     byte[]newInfo=concat(p2(ms),p2(maxLocals),p4(newCode.length),newCode,tail);byte[]newAttr=concat(p2(anIdx),p4(newInfo.length),newInfo);result=concat(Arrays.copyOfRange(data,0,attrStart),newAttr,Arrays.copyOfRange(data,end,data.length));oldLen=codeLen;newLen=newCode.length;oldMs=maxStack;newMs=ms;
                 }
                 o=end;

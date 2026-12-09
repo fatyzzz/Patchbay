@@ -317,6 +317,9 @@ public final class BmlReflectionBridgeTemplate {
             for(String[] col:METHODS.getOrDefault(sourceName,List.of()))
                 if(col[1].equals(old)&&col[6].equals(exact)&&
                    col[4].equals(current.getName().replace('.','/')))names.add(col[5]);
+            // JVM resolution checks the owner itself first: its own (even private) match
+            // must win over an unrelated same-named source method on a supertype.
+            if(current==owner&&!names.isEmpty())break;
             Class<?> parent=current.getSuperclass();if(parent!=null)pending.add(parent);
             for(Class<?> face:current.getInterfaces())pending.add(face);
         }

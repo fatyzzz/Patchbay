@@ -33,9 +33,9 @@ javac -cp bml-control.jar -d tests-classes loader/tests/MapPackIdentitySmoke.jav
 java -cp "bml-control.jar;tests-classes" dev.bitwigre.bml.MapPackIdentitySmoke
 ```
 
-`ModVariantsSmoke.java` checks mod variants: a mod whose root build isn't available uses the first available
-`variants/<build-key>/` build, newest Bitwig version first; with none it keeps the root's reason, and a variant
-with another `mod.id` is refused. Synthetic mods and remap; prints `MOD_VARIANTS_SMOKE_OK`:
+`ModVariantsSmoke.java` checks mod variants: a mod uses the first available `variants/<build-key>/` build,
+newest Bitwig version first, even when its root build is available too; with none it uses the root or keeps the
+root's reason, and a variant with another `mod.id` is refused. Synthetic mods and remap; prints `MOD_VARIANTS_SMOKE_OK`:
 
 ```
 javac -cp bml-control.jar -d tests-classes loader/tests/ModVariantsSmoke.java

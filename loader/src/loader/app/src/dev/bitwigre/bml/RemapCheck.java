@@ -116,7 +116,7 @@ final class RemapCheck {
     /** Why a mod folder's build (its parsed mod.json) isn't available on the installed Bitwig; null when it is. */
     interface Gap { String of(Path dir,Map<String,Object> manifest) throws IOException; }
 
-    /** A mod whose root build isn't available may ship other builds in {@code variants/<build-key>/}, each a
+    /** A mod may ship other builds in {@code variants/<build-key>/}, each a
      *  complete mod.json (same mod.id) with its helper.jar and resources: the first available one, newest
      *  Bitwig version first, or null (the mod stays not available, for the root's reason). */
     static Path variant(Path modDir,String id,Gap gap) throws IOException {
@@ -134,6 +134,12 @@ final class RemapCheck {
             if(gap.of(dir,manifest)==null)return dir;
         }
         return null;
+    }
+    /** The folder to prepare for a mod: its first available variant (see {@link #variant}), even when the root
+     *  build would translate too, else the root folder. */
+    static Path build(Path modDir,String id,Gap gap) throws IOException {
+        Path v=variant(modDir,id,gap);
+        return v==null?modDir:v;
     }
     /** Build keys ("macos-6.2-Beta-1", "macos-6.1.10") by their version, newest first: numbers compare as
      *  numbers, a release is newer than its pre-releases ("6.2" > "6.2-Beta-1"). */

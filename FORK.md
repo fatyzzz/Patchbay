@@ -25,7 +25,8 @@ Branch `fast-prepare` (on top of `main`, which tracks upstream `main`):
    target build. Test: `loader/src/loader/tests/MapPackIdentitySmoke.java`.
 5. `Prepare a mod's variant when its root build isn't available`: a mod folder may hold other builds in
    `variants/<build-key>/`; `RemapCheck.variant` picks the first available one (newest Bitwig first) for
-   `JavaPreparer.discover` and the window's `PackageInventory.markUnavailable`. Docs: `docs/sdk/mods.md`
+   `JavaPreparer.discover` and the window's `PackageInventory.markUnavailable`. From `0.36.0-dev.17-fz.4` an
+   available variant is prepared even when the root build would translate too. Docs: `docs/sdk/mods.md`
    (Running on several Bitwig versions). Test: `loader/src/loader/tests/ModVariantsSmoke.java`.
 6. The version commit: `LOADER_VERSION` in `JavaPreparer.java` is `<upstream>-fz.<n>`, and a
    `CHANGELOG.md` entry.

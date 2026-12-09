@@ -2,6 +2,19 @@
 
 Changes to Patchbay Mod Loader, newest first. Mods have their own notes on the [Mods releases page](https://github.com/shaboogen-dev/Mods/releases). Versions before 0.36.0-dev.13 were test builds; their notes are on the [releases page](https://github.com/shaboogen-dev/Patchbay/releases).
 
+## 0.36.0-dev.17-fz.4 (9 Dec 2026, fork fatyzzz/Patchbay)
+
+### Changed
+
+- **Mod variants win:** when a mod ships a `variants/<build-key>/` build that is available on the installed Bitwig, the loader now uses it even if the root build would translate too. Before, the variant was used only when the root build was not available. A translated root can match members by name whose meaning changed (on 6.2 an interface became a class), so the build written for that Bitwig is the safer choice. With no available variant the root build is used as before.
+
+### Fixed
+
+- **Bitwig 6.2 Beta 1:** Framework: Actions and Menus failed preparation with `VerifyError: Bad local variable type` in its hook at the end of `cMC.addMenuItems`. Bitwig's stack map frame at that method's last `return` leaves out a dead method parameter, and the hook loads it. The loader now restores the declared type of every object parameter the hook loads (not only `this`) in that frame and the frames leading to it, and still refuses when the method reassigns that local.
+- **Reflection bridge:** a mod's by-name lookup of a Bitwig method picked no name when the owner class matched the old name and an unrelated method of the same old name sat on a supertype, so the lookup failed (Bitwig 6.2 Beta 1: Arranger: Pin Track and Framework: Panels, `no such method: baa.fBD()void`). The owner's own match now wins, as in Java's own method resolution.
+- **Framework: Preferences on Bitwig 6.2 Beta 1:** the mods' Settings pages showed up after every Bitwig page. 6.2 adds its pages in a loop through one call, so the hook ran once per page; the pages are now added once, after Bitwig's last.
+- Otherwise the same as fz.3.
+
 ## 0.36.0-dev.17-fz.3 (8 Dec 2026, fork fatyzzz/Patchbay)
 
 ### Added

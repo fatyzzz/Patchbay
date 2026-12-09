@@ -23,7 +23,7 @@ import java.util.regex.*;
  * Experimental implementation: requires Windows 6.1.3 user runtime acceptance.
  */
 public final class JavaPreparer {
-    static final String LOADER_VERSION = "0.36.0-dev.17-fz.3";
+    static final String LOADER_VERSION = "0.36.0-dev.17-fz.4";
     private static final String TSV = "\t";
     private final Path loader, bitwigBin, modsRoot, componentsRoot, runtime, stockJar;
     private final BmlPaths paths;
@@ -682,11 +682,10 @@ public final class JavaPreparer {
             if(selectionActive && (entry.id==null||!selected.contains(entry.id)))continue;
             if(!entry.loadable())throw new IOException("Selected mod '"+entry.key()+"' cannot prepare: "+entry.issueSummary()+" ["+entry.directory+"]");
             Map<String,Object> manifest=json(manifestPath);
-            // Root build not available here: prepare the first available variants/<build-key>/ build instead.
-            // (Only a folder with variants/ pays for the root's own remap scan; the others are checked together below.)
-            Path variant=entry.id==null||!Files.isDirectory(dir.resolve("variants"))||gap(dir,manifest,entry.id)==null?null
-                :RemapCheck.variant(dir,entry.id,(d,m)->gap(d,m,entry.id));
-            if(variant!=null){
+            // An available variants/<build-key>/ build wins over the root: it was written for that Bitwig, while a
+            // translated root can name-match members whose meaning changed (6.2: an interface became a class).
+            Path variant=entry.id==null?dir:RemapCheck.build(dir,entry.id,(d,m)->gap(d,m,entry.id));
+            if(!variant.equals(dir)){
                 debug("Using "+dir.relativize(variant)+" for "+entry.id);
                 manifestPath=variant.resolve("mod.json");manifest=json(manifestPath);
             }
